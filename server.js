@@ -46,6 +46,7 @@ function chamar(metodo, caminho, { corpo, headers = {} } = {}) {
   });
 }
 
+// o token da BassPago dura poucos minutos: vale o prazo que ela informa, com 30 s de folga
 let token = null;
 async function autorizacao() {
   if (token && token.expira > Date.now()) return token.valor;
@@ -53,14 +54,27 @@ async function autorizacao() {
     corpo: { clientId: BASSPAGO_CLIENT_ID, clientSecret: BASSPAGO_CLIENT_SECRET, grantType: 'client_credentials' },
   });
   if (!r.json?.accessToken) throw new Error(`login na BassPago falhou (HTTP ${r.status})`);
-  token = { valor: `Bearer ${r.json.accessToken}`, expira: Date.now() + 50 * 60 * 1000 };
+  const expira = Number(r.json.expiresAt) * 1000 || Date.now() + 4 * 60 * 1000;
+  token = { valor: `Bearer ${r.json.accessToken}`, expira: expira - 30000 };
+  console.log('login ok, token vale', Math.round((expira - Date.now()) / 1000), 's');
   return token.valor;
+}
+
+const loginRecusado = (r) => r.status === 401 || /access token/i.test(String(r.json?.detail || r.json?.title || r.json?.message || ''));
+
+// token recusado: faz login de novo e repete uma vez (o pedido recusado não foi processado)
+async function comLogin(metodo, caminho, { headers = {}, corpo } = {}) {
+  const pedir = async () => chamar(metodo, caminho, { corpo, headers: { ...headers, Authorization: await autorizacao() } });
+  const r = await pedir();
+  if (!loginRecusado(r)) return r;
+  token = null;
+  return pedir();
 }
 
 const chaveIdem = (id) => `roundfysaque${id}`;
 const motivo = (r) => String(r.json?.detail || r.json?.title || r.json?.message || `HTTP ${r.status}`).slice(0, 300);
 
-// recusado = com certeza não pagou; incerto = só a consulta pode dizer
+// recusado = com certeza não pagou; tentar_depois = problema nosso de acesso, nada saiu; incerto = só a consulta pode dizer
 async function enviarPix({ id, valor, chave, tipo }) {
   if (!Number.isSafeInteger(id) || id <= 0 || !(valor > 0 && valor <= VALOR_MAXIMO)
     || Math.abs(valor * 100 - Math.round(valor * 100)) > 1e-6
@@ -68,12 +82,11 @@ async function enviarPix({ id, valor, chave, tipo }) {
     return { resultado: 'recusado', erro: 'Pedido inválido' };
   }
 
-  let auth;
-  try { auth = await autorizacao(); } catch (err) { return { resultado: 'recusado', erro: err.message }; }
+  try { await autorizacao(); } catch (err) { return { resultado: 'tentar_depois', erro: err.message }; }
 
   try {
-    const r = await chamar('POST', '/pix/payments/dict', {
-      headers: { Authorization: auth, 'x-idempotency-key': chaveIdem(id) },
+    const r = await comLogin('POST', '/pix/payments/dict', {
+      headers: { 'x-idempotency-key': chaveIdem(id) },
       // NORM sem creditorDocument: paga qualquer chave válida, mesmo que não seja do vendedor
       corpo: {
         priority: 'NORM', paymentFlow: 'INSTANT', expiration: 600,
@@ -82,10 +95,9 @@ async function enviarPix({ id, valor, chave, tipo }) {
       },
     });
     if (r.status >= 200 && r.status < 300) return { resultado: 'aceito', e2e: r.json?.endToEndId || r.json?.data?.endToEndId || null };
-    if ([400, 401, 403, 404, 422].includes(r.status)) {
-      if (r.status === 401) token = null;
-      return { resultado: 'recusado', erro: motivo(r) };
-    }
+    console.log('BassPago respondeu', r.status, motivo(r));
+    if (loginRecusado(r) || r.status === 403 || r.status === 429) return { resultado: 'tentar_depois', erro: motivo(r) };
+    if ([400, 404, 422].includes(r.status)) return { resultado: 'recusado', erro: motivo(r) };
     return { resultado: 'incerto', erro: motivo(r) };
   } catch (err) {
     return { resultado: 'incerto', erro: err.message };
@@ -93,15 +105,14 @@ async function enviarPix({ id, valor, chave, tipo }) {
 }
 
 async function consultarPix(id) {
-  const r = await chamar('GET', `/pix/payments/idempotencyKey/${chaveIdem(id)}`, { headers: { Authorization: await autorizacao() } });
+  const r = await comLogin('GET', `/pix/payments/idempotencyKey/${chaveIdem(id)}`);
   if (r.status === 200 && r.json?.data?.status) return { status: r.json.data.status, e2e: r.json.data.endToEndId || null, erro: r.json.data.errorCode || null };
   if (r.json?.type === 'onz-0009') return { status: 'NAO_ENCONTRADO' };
-  if (r.status === 401) token = null;
   throw new Error(motivo(r));
 }
 
 async function saldo() {
-  const r = await chamar('GET', '/accounts/balances', { headers: { Authorization: await autorizacao() } });
+  const r = await comLogin('GET', '/accounts/balances');
   const disponivel = r.json?.data?.[0]?.balanceAmount?.available;
   if (typeof disponivel !== 'number') throw new Error(motivo(r));
   return { disponivel };
