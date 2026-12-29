@@ -7,8 +7,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 
 const {
-  SAQUE_SERVICE_SECRET, BASSPAGO_CLIENT_ID, BASSPAGO_CLIENT_SECRET,
-  BASSPAGO_PFX_BASE64, BASSPAGO_PFX_PATH, BASSPAGO_PFX_SENHA,
+  SAQUE_SERVICE_SECRET,
   BASSPAGO_BASE = 'https://pagamentos.basspago.com.br/api/v2',
   PORT = 10000,
 } = process.env;
@@ -17,17 +16,24 @@ const VALOR_MAXIMO = 10000;
 
 if (!SAQUE_SERVICE_SECRET || SAQUE_SERVICE_SECRET.length < 32) throw new Error('SAQUE_SERVICE_SECRET ausente ou curto');
 
-const pfx = BASSPAGO_PFX_BASE64 ? Buffer.from(BASSPAGO_PFX_BASE64, 'base64')
-  : BASSPAGO_PFX_PATH ? fs.readFileSync(BASSPAGO_PFX_PATH) : undefined;
+// duas contas na mesma API: BASSPAGO_* é a conta 1 e BASSPAGO2_* é a conta 2
+function conta(numero, prefixo) {
+  const env = (nome) => process.env[`${prefixo}_${nome}`];
+  const pfx = env('PFX_BASE64') ? Buffer.from(env('PFX_BASE64'), 'base64')
+    : env('PFX_PATH') ? fs.readFileSync(env('PFX_PATH')) : undefined;
+  return { numero, clientId: env('CLIENT_ID'), clientSecret: env('CLIENT_SECRET'), pfx, senha: env('PFX_SENHA'), token: null };
+}
+const CONTAS = { 1: conta(1, 'BASSPAGO'), 2: conta(2, 'BASSPAGO2') };
+const configurada = (c) => Boolean(c?.clientId && c.clientSecret);
 
-function chamar(metodo, caminho, { corpo, headers = {} } = {}) {
+function chamar(c, metodo, caminho, { corpo, headers = {} } = {}) {
   const url = new URL(BASSPAGO_BASE + caminho);
   const dados = corpo ? JSON.stringify(corpo) : null;
   const transporte = url.protocol === 'http:' ? http : https; // http só nos testes locais
   return new Promise((resolve, reject) => {
     const req = transporte.request(url, {
       method: metodo,
-      ...(url.protocol === 'https:' && { pfx, passphrase: BASSPAGO_PFX_SENHA }),
+      ...(url.protocol === 'https:' && { pfx: c.pfx, passphrase: c.senha }),
       headers: { ...headers, ...(dados && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(dados) }) },
       timeout: 20000,
     }, (res) => {
@@ -47,27 +53,26 @@ function chamar(metodo, caminho, { corpo, headers = {} } = {}) {
 }
 
 // o token da BassPago dura poucos minutos: vale o prazo que ela informa, com 30 s de folga
-let token = null;
-async function autorizacao() {
-  if (token && token.expira > Date.now()) return token.valor;
-  const r = await chamar('POST', '/oauth/token', {
-    corpo: { clientId: BASSPAGO_CLIENT_ID, clientSecret: BASSPAGO_CLIENT_SECRET, grantType: 'client_credentials' },
+async function autorizacao(c) {
+  if (c.token && c.token.expira > Date.now()) return c.token.valor;
+  const r = await chamar(c, 'POST', '/oauth/token', {
+    corpo: { clientId: c.clientId, clientSecret: c.clientSecret, grantType: 'client_credentials' },
   });
   if (!r.json?.accessToken) throw new Error(`login na BassPago falhou (HTTP ${r.status})`);
   const expira = Number(r.json.expiresAt) * 1000 || Date.now() + 4 * 60 * 1000;
-  token = { valor: `Bearer ${r.json.accessToken}`, expira: expira - 30000 };
-  console.log('login ok, token vale', Math.round((expira - Date.now()) / 1000), 's');
-  return token.valor;
+  c.token = { valor: `Bearer ${r.json.accessToken}`, expira: expira - 30000 };
+  console.log('login ok na conta', c.numero, 'token vale', Math.round((expira - Date.now()) / 1000), 's');
+  return c.token.valor;
 }
 
 const loginRecusado = (r) => r.status === 401 || /access token/i.test(String(r.json?.detail || r.json?.title || r.json?.message || ''));
 
 // token recusado: faz login de novo e repete uma vez (o pedido recusado não foi processado)
-async function comLogin(metodo, caminho, { headers = {}, corpo } = {}) {
-  const pedir = async () => chamar(metodo, caminho, { corpo, headers: { ...headers, Authorization: await autorizacao() } });
+async function comLogin(c, metodo, caminho, { headers = {}, corpo } = {}) {
+  const pedir = async () => chamar(c, metodo, caminho, { corpo, headers: { ...headers, Authorization: await autorizacao(c) } });
   const r = await pedir();
   if (!loginRecusado(r)) return r;
-  token = null;
+  c.token = null;
   return pedir();
 }
 
@@ -75,17 +80,17 @@ const chaveIdem = (id) => `roundfysaque${id}`;
 const motivo = (r) => String(r.json?.detail || r.json?.title || r.json?.message || `HTTP ${r.status}`).slice(0, 300);
 
 // recusado = com certeza não pagou; tentar_depois = problema nosso de acesso, nada saiu; incerto = só a consulta pode dizer
-async function enviarPix({ id, valor, chave, tipo }) {
+async function enviarPix(c, { id, valor, chave, tipo }) {
   if (!Number.isSafeInteger(id) || id <= 0 || !(valor > 0 && valor <= VALOR_MAXIMO)
     || Math.abs(valor * 100 - Math.round(valor * 100)) > 1e-6
     || !['CPF', 'CNPJ', 'EMAIL', 'PHONE', 'EVP'].includes(tipo) || typeof chave !== 'string' || !chave || chave.length > 140) {
     return { resultado: 'recusado', erro: 'Pedido inválido' };
   }
 
-  try { await autorizacao(); } catch (err) { return { resultado: 'tentar_depois', erro: err.message }; }
+  try { await autorizacao(c); } catch (err) { return { resultado: 'tentar_depois', erro: err.message }; }
 
   try {
-    const r = await comLogin('POST', '/pix/payments/dict', {
+    const r = await comLogin(c, 'POST', '/pix/payments/dict', {
       headers: { 'x-idempotency-key': chaveIdem(id) },
       // NORM sem creditorDocument: paga qualquer chave válida, mesmo que não seja do vendedor
       corpo: {
@@ -104,15 +109,15 @@ async function enviarPix({ id, valor, chave, tipo }) {
   }
 }
 
-async function consultarPix(id) {
-  const r = await comLogin('GET', `/pix/payments/idempotencyKey/${chaveIdem(id)}`);
+async function consultarPix(c, id) {
+  const r = await comLogin(c, 'GET', `/pix/payments/idempotencyKey/${chaveIdem(id)}`);
   if (r.status === 200 && r.json?.data?.status) return { status: r.json.data.status, e2e: r.json.data.endToEndId || null, erro: r.json.data.errorCode || null };
   if (r.json?.type === 'onz-0009') return { status: 'NAO_ENCONTRADO' };
   throw new Error(motivo(r));
 }
 
-async function saldo() {
-  const r = await comLogin('GET', '/accounts/balances');
+async function saldo(c) {
+  const r = await comLogin(c, 'GET', '/accounts/balances');
   const disponivel = r.json?.data?.[0]?.balanceAmount?.available;
   if (typeof disponivel !== 'number') throw new Error(motivo(r));
   return { disponivel };
@@ -135,14 +140,19 @@ export const servidor = http.createServer((req, res) => {
     try {
       if (req.method === 'GET' && req.url === '/health') return responder(200, { ok: true });
       if (!assinado(req, corpo)) return responder(401, { error: 'Não autorizado' });
-      if (req.method === 'POST' && req.url === '/pix') {
-        const r = await enviarPix(JSON.parse(corpo));
-        console.log('pix', JSON.parse(corpo).id, r.resultado, r.erro || '');
+      // sem indicação de conta, é a conta 1
+      const url = new URL(req.url, 'http://local');
+      const pedido = req.method === 'POST' ? JSON.parse(corpo) : null;
+      const c = CONTAS[Number(pedido?.conta ?? url.searchParams.get('conta') ?? 1)];
+      if (!configurada(c)) return responder(404, { error: 'Conta não configurada' });
+      if (req.method === 'POST' && url.pathname === '/pix') {
+        const r = await enviarPix(c, pedido);
+        console.log('pix', pedido.id, 'conta', c.numero, r.resultado, r.erro || '');
         return responder(200, r);
       }
-      const consulta = req.method === 'GET' && req.url.match(/^\/pix\/(\d{1,15})$/);
-      if (consulta) return responder(200, await consultarPix(Number(consulta[1])));
-      if (req.method === 'GET' && req.url === '/saldo') return responder(200, await saldo());
+      const consulta = req.method === 'GET' && url.pathname.match(/^\/pix\/(\d{1,15})$/);
+      if (consulta) return responder(200, await consultarPix(c, Number(consulta[1])));
+      if (req.method === 'GET' && url.pathname === '/saldo') return responder(200, await saldo(c));
       responder(404, { error: 'Rota não encontrada' });
     } catch (err) {
       console.error('erro:', err.message);
